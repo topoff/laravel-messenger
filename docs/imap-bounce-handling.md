@@ -51,6 +51,9 @@ In your application's `config/messenger.php` (or env vars feeding it):
 
             // Optional heartbeat, called after every successful sweep.
             'ping_url'             => env('MESSENGER_IMAP_INFO_PING_URL'),
+
+            // Optional: extra folders read in report mode (see «Report folders»).
+            'report_folders'       => ['Spam'],
         ],
     ],
 ],
@@ -90,7 +93,20 @@ php artisan messenger:imap:fetch topoffer_info         # one full sweep
 
 The scheduler entry runs automatically once `messenger.imap.enabled` is `true` (default cron: `*/10 * * * *`).
 
-### 5. Heartbeat (optional)
+### 5. Report folders (optional)
+
+Mail providers sometimes file bounces and complaints into a spam folder, where a single-folder sweep never sees them. List such folders in `report_folders`. `ProcessImapInboxJob` reads them after `folder`, over the same connection and **under the same inbox key**, so the duplicate protection spans all folders of the inbox.
+
+A report folder is read in **report mode** (`ImapBounceProcessor::process(..., deliveryReportsOnly: true)`):
+
+- Only bounces and complaints that match a sent message **by id** (correlation id or SES message id) are processed — same events, same move to `Bounces` / `Complaints` as in the main folder. The recipient fallback does not count: a spam that merely names a recipient must not disable an address.
+- Everything else — replies, auto-replies, unknown mail, reports without an id match — is left alone: no fingerprint, no event (not even `ImapMessageProcessedEvent`), no auto-response, no forward. It is flagged seen and stays in the folder. Answering spam would create backscatter.
+- A copy of mail already processed from another folder is flagged seen, so it does not fill the fetch limit.
+- A report folder that is missing or fails is logged; the job fails after all folders were tried and the heartbeat is not pinged. The main folder is processed regardless.
+
+Like the main folder, only **unseen** mail of the last `fetch_since_days` is read.
+
+### 6. Heartbeat (optional)
 
 Set `ping_url` on an inbox (e.g. an Oh Dear cron check URL) to get alerted when the inbox stops being read. `ProcessImapInboxJob` calls it with a GET request **after a successful sweep**, from inside the job — not from the scheduler. A failed IMAP login, a missing folder, a scheduler entry that is no longer registered (`imap.enabled` off, inbox config gone) or a stalled queue all stop the heartbeat. A failing ping is only logged as a warning and never fails the sweep. Manual runs via `messenger:imap:fetch` ping as well (dry runs do not, they never reach the job).
 

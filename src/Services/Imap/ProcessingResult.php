@@ -24,9 +24,30 @@ final class ProcessingResult
 
     public int $skippedDuplicate = 0;
 
+    public int $ignoredInReportFolder = 0;
+
     public int $errors = 0;
 
     public function __construct(public readonly string $inboxKey) {}
+
+    /**
+     * Adds the counts of another pass over the same inbox (e.g. a report
+     * folder) to this result.
+     */
+    public function merge(self $other): self
+    {
+        $this->hardBounces += $other->hardBounces;
+        $this->softBounces += $other->softBounces;
+        $this->complaints += $other->complaints;
+        $this->replies += $other->replies;
+        $this->autoReplies += $other->autoReplies;
+        $this->unknown += $other->unknown;
+        $this->skippedDuplicate += $other->skippedDuplicate;
+        $this->ignoredInReportFolder += $other->ignoredInReportFolder;
+        $this->errors += $other->errors;
+
+        return $this;
+    }
 
     /**
      * @return array<string, int|string>
@@ -42,6 +63,7 @@ final class ProcessingResult
             'auto_replies' => $this->autoReplies,
             'unknown' => $this->unknown,
             'skipped_duplicate' => $this->skippedDuplicate,
+            'ignored_in_report_folder' => $this->ignoredInReportFolder,
             'errors' => $this->errors,
         ];
     }

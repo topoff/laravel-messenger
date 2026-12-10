@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Mail;
 use Topoff\Messenger\Events\ImapMessageProcessedEvent;
 use Topoff\Messenger\Events\MessageComplaintEvent;
 use Topoff\Messenger\Events\MessagePermanentBouncedEvent;
@@ -225,4 +226,128 @@ it('calls markProcessed with the right classification', function () {
         ['uid' => 'uid-1', 'classification' => BounceClassification::HardBounce],
         ['uid' => 'uid-2', 'classification' => BounceClassification::Reply],
     ]);
+});
+
+describe('report mode (deliveryReportsOnly)', function () {
+    it('processes an id-matched hard bounce like the main folder', function () {
+        Event::fake();
+
+        $tracked = createMessage([
+            'tracking_correlation_id' => '01234567-89ab-7cde-8123-456789abcdef',
+            'tracking_recipient_contact' => 'broken@example.org',
+        ]);
+
+        $source = new InMemoryInboundMessageSource('topoffer_info', [
+            'uid-1' => readFixture('postfix_hard_bounce.eml'),
+        ]);
+
+        $result = makeProcessor()->process($source, deliveryReportsOnly: true);
+
+        expect($result->hardBounces)->toBe(1)
+            ->and($result->ignoredInReportFolder)->toBe(0)
+            ->and($source->marked[0]['classification'])->toBe(BounceClassification::HardBounce);
+        Event::assertDispatched(MessagePermanentBouncedEvent::class, fn ($e) => $e->message->id === $tracked->id);
+    });
+
+    it('processes an id-matched complaint like the main folder', function () {
+        Event::fake();
+
+        $tracked = createMessage([
+            'tracking_correlation_id' => '33334444-5555-7666-8777-888899990000',
+            'tracking_recipient_contact' => 'subscriber@isp.example',
+        ]);
+
+        $source = new InMemoryInboundMessageSource('topoffer_info', [
+            'uid-arf' => readFixture('arf_complaint.eml'),
+        ]);
+
+        $result = makeProcessor()->process($source, deliveryReportsOnly: true);
+
+        expect($result->complaints)->toBe(1);
+        Event::assertDispatched(MessageComplaintEvent::class, fn ($e) => $e->message->id === $tracked->id);
+    });
+
+    it('ignores a bounce that only matches via the recipient fallback', function () {
+        Event::fake();
+
+        $tracked = createMessage([
+            'tracking_correlation_id' => 'ffffffff-0000-7000-8000-000000000000',
+            'tracking_recipient_contact' => 'broken@example.org',
+        ]);
+
+        $source = new InMemoryInboundMessageSource('topoffer_info', [
+            'uid-1' => readFixture('postfix_hard_bounce.eml'),
+        ]);
+
+        $result = makeProcessor()->process($source, deliveryReportsOnly: true);
+
+        expect($result->hardBounces)->toBe(0)
+            ->and($result->ignoredInReportFolder)->toBe(1)
+            ->and($source->marked[0]['classification'])->toBe(BounceClassification::Unknown);
+        expect($tracked->refresh()->bounced_at)->toBeNull();
+        Event::assertNotDispatched(MessagePermanentBouncedEvent::class);
+        Event::assertNotDispatched(ImapMessageProcessedEvent::class);
+    });
+
+    it('never reacts to replies, auto-replies or unknown mail', function (string $fixture) {
+        Event::fake();
+        config()->set('messenger.imap.forward.unhandled_to', 'humans@example.test');
+        config()->set('messenger.imap.auto_reply.enabled', true);
+        config()->set('messenger.imap.auto_reply.contact_address', 'info@example.test');
+        Mail::fake();
+
+        createMessage([
+            'tracking_correlation_id' => '77778888-9999-7aaa-8bbb-cccccccccccc',
+            'tracking_recipient_contact' => 'bob@customer.example',
+        ]);
+
+        $source = new InMemoryInboundMessageSource('topoffer_info', [
+            'uid-x' => readFixture($fixture),
+        ]);
+
+        $result = makeProcessor()->process($source, deliveryReportsOnly: true);
+
+        expect($result->ignoredInReportFolder)->toBe(1)
+            ->and($result->replies + $result->autoReplies + $result->unknown)->toBe(0)
+            ->and($source->marked)->toHaveCount(1)
+            ->and($source->marked[0]['classification'])->toBe(BounceClassification::Unknown);
+        Event::assertNotDispatched(MessageReplyReceivedEvent::class);
+        Event::assertNotDispatched(ImapMessageProcessedEvent::class);
+        Mail::assertNothingOutgoing();
+    })->with(['genuine_reply.eml', 'auto_reply_vacation.eml', 'unsolicited_with_attachment.eml']);
+
+    it('leaves no fingerprint for ignored mail, so the main folder can still process it', function () {
+        Event::fake();
+
+        createMessage([
+            'tracking_correlation_id' => '77778888-9999-7aaa-8bbb-cccccccccccc',
+            'tracking_recipient_contact' => 'bob@customer.example',
+        ]);
+        $raw = readFixture('genuine_reply.eml');
+
+        makeProcessor()->process(new InMemoryInboundMessageSource('topoffer_info', ['uid-spam' => $raw]), deliveryReportsOnly: true);
+        $result = makeProcessor()->process(new InMemoryInboundMessageSource('topoffer_info', ['uid-inbox' => $raw]));
+
+        expect($result->replies)->toBe(1)
+            ->and($result->skippedDuplicate)->toBe(0);
+        Event::assertDispatched(MessageReplyReceivedEvent::class);
+    });
+
+    it('flags a copy of already processed mail seen', function () {
+        Event::fake();
+
+        createMessage([
+            'tracking_correlation_id' => '01234567-89ab-7cde-8123-456789abcdef',
+            'tracking_recipient_contact' => 'broken@example.org',
+        ]);
+        $raw = readFixture('postfix_hard_bounce.eml');
+
+        makeProcessor()->process(new InMemoryInboundMessageSource('topoffer_info', ['uid-inbox' => $raw]));
+        $spam = new InMemoryInboundMessageSource('topoffer_info', ['uid-spam' => $raw]);
+        $result = makeProcessor()->process($spam, deliveryReportsOnly: true);
+
+        expect($result->skippedDuplicate)->toBe(1)
+            ->and($result->hardBounces)->toBe(0)
+            ->and($spam->marked[0]['classification'])->toBe(BounceClassification::Unknown);
+    });
 });

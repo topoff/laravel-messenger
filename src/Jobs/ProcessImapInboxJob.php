@@ -30,6 +30,13 @@ use Topoff\Messenger\Services\Imap\WebklexInboundMessageSource;
  * (heartbeat, e.g. an Oh Dear cron check). It pings from inside the job, not
  * from the scheduler, so the heartbeat proves that the inbox was actually
  * read — a failing IMAP login or a missing scheduler entry both stop it.
+ *
+ * An inbox may list `report_folders` (e.g. the provider's spam folder). They
+ * are read after the main folder, over the same connection and under the same
+ * inbox key (shared duplicate protection), in report mode: only id-matched
+ * bounces and complaints are processed, everything else is only flagged
+ * seen and stays where it is. A report folder that fails is logged, the job
+ * fails after all folders were tried — and the heartbeat is not pinged.
  */
 class ProcessImapInboxJob implements ShouldBeUnique, ShouldQueue
 {
@@ -70,7 +77,25 @@ class ProcessImapInboxJob implements ShouldBeUnique, ShouldQueue
 
             $result = $processor->process($source, $limit);
 
+            $failedReportFolders = [];
+            foreach ($this->reportFolders($config) as $reportFolderName) {
+                try {
+                    $result->merge($this->processReportFolder($client, $processor, $reportFolderName, $limit, $sinceDays));
+                } catch (Throwable $e) {
+                    $failedReportFolders[] = $reportFolderName;
+                    Log::error('ProcessImapInboxJob: report folder failed', [
+                        'inbox_key' => $this->inboxKey,
+                        'folder' => $reportFolderName,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
+
             Log::info('ProcessImapInboxJob: pass complete', $result->toArray());
+
+            if ($failedReportFolders !== []) {
+                throw new \RuntimeException("IMAP report folder(s) '".implode("', '", $failedReportFolders)."' failed on inbox '{$this->inboxKey}'.");
+            }
 
             $this->pingHeartbeat($config['ping_url'] ?? null);
 
@@ -89,6 +114,56 @@ class ProcessImapInboxJob implements ShouldBeUnique, ShouldQueue
                 // ignore
             }
         }
+    }
+
+    /**
+     * @param  array<string, mixed>  $config
+     * @return list<string>
+     */
+    private function reportFolders(array $config): array
+    {
+        $folders = $config['report_folders'] ?? [];
+        if (! is_array($folders)) {
+            return [];
+        }
+
+        return array_values(array_filter(
+            array_map(trim(...), array_filter($folders, is_string(...))),
+            fn (string $name): bool => $name !== '',
+        ));
+    }
+
+    /**
+     * Report mode: replies, auto-replies and unknown mail are only flagged
+     * seen (the processor reports everything it ignores as Unknown).
+     */
+    private function processReportFolder(
+        object $client,
+        ImapBounceProcessor $processor,
+        string $folderName,
+        int $limit,
+        ?int $sinceDays,
+    ): ProcessingResult {
+        $folder = $client->getFolder($folderName);
+        if ($folder === null) {
+            throw new \RuntimeException("IMAP report folder '{$folderName}' not found on inbox '{$this->inboxKey}'.");
+        }
+
+        $afterProcess = array_merge((array) config('messenger.imap.after_process'), [
+            'reply' => 'seen',
+            'auto_reply' => 'seen',
+            'unknown' => 'seen',
+        ]);
+
+        $source = new WebklexInboundMessageSource(
+            inboxKey: $this->inboxKey,
+            folder: $folder,
+            afterProcess: $afterProcess,
+            folders: (array) config('messenger.imap.folders'),
+            sinceDays: $sinceDays,
+        );
+
+        return $processor->process($source, $limit, deliveryReportsOnly: true);
     }
 
     /**

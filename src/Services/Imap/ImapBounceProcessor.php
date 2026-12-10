@@ -39,6 +39,14 @@ use Topoff\Messenger\Models\Message;
  * so consumers of the existing events don't see any structural difference.
  *
  * This class never writes to the SES suppression list — see docs.
+ *
+ * Report mode ($deliveryReportsOnly, used for an inbox's `report_folders`,
+ * e.g. the provider's spam folder): only bounces and complaints that match a
+ * sent message by id (correlation id or SES message id — never the recipient
+ * fallback) are processed. Everything else is left alone: no fingerprint, no
+ * event, no auto-response, no forward — it is only flagged seen via
+ * markProcessed(Unknown), which the caller maps to 'seen'. Answering spam
+ * would create backscatter.
  */
 class ImapBounceProcessor
 {
@@ -51,7 +59,7 @@ class ImapBounceProcessor
         private readonly UnhandledMailAutoResponder $responder,
     ) {}
 
-    public function process(InboundMessageSource $source, int $limit = 200): ProcessingResult
+    public function process(InboundMessageSource $source, int $limit = 200, bool $deliveryReportsOnly = false): ProcessingResult
     {
         $result = new ProcessingResult($source->inboxKey());
 
@@ -66,7 +74,7 @@ class ImapBounceProcessor
             }
 
             try {
-                $this->processOne($source, $uid, $raw, $result);
+                $this->processOne($source, $uid, $raw, $result, $deliveryReportsOnly);
             } catch (Throwable $e) {
                 $result->errors++;
                 Log::error('ImapBounceProcessor: failed to process inbound message', [
@@ -86,12 +94,18 @@ class ImapBounceProcessor
         string $uid,
         string $raw,
         ProcessingResult $result,
+        bool $deliveryReportsOnly,
     ): void {
         $inboxKey = $source->inboxKey();
         $fingerprint = $this->tracker->fingerprint($raw);
 
         if ($this->tracker->isProcessed($inboxKey, $fingerprint)) {
             $result->skippedDuplicate++;
+            if ($deliveryReportsOnly) {
+                // A copy of mail already handled from another folder: flag it
+                // seen so it does not stay unread and fill the fetch limit.
+                $source->markProcessed($uid, BounceClassification::Unknown);
+            }
 
             return;
         }
@@ -100,6 +114,19 @@ class ImapBounceProcessor
         $report = $this->classifier->classify($inbound);
         $matchOutcome = $this->matcher->matchDetailed($report);
         $matches = $matchOutcome->matches;
+
+        if ($deliveryReportsOnly && ! $this->isTrustedDeliveryReport($report->classification, $matchOutcome)) {
+            $result->ignoredInReportFolder++;
+            Log::info('ImapBounceProcessor: ignored mail in report folder', [
+                'inbox_key' => $inboxKey,
+                'imap_uid' => $uid,
+                'classification' => $report->classification->value,
+                'matched_via' => $matchOutcome->via,
+            ]);
+            $source->markProcessed($uid, BounceClassification::Unknown);
+
+            return;
+        }
 
         $reserved = $this->tracker->reserve($inboxKey, $fingerprint, $uid, $report->classification);
         if (! $reserved) {
@@ -276,6 +303,17 @@ class ImapBounceProcessor
         if (! $event->isHandled()) {
             $this->dispatchUnhandled($inbound, $raw, $inboxKey, 'unhandled_reply');
         }
+    }
+
+    private function isTrustedDeliveryReport(BounceClassification $classification, MatchOutcome $matchOutcome): bool
+    {
+        $isReport = in_array($classification, [
+            BounceClassification::HardBounce,
+            BounceClassification::SoftBounce,
+            BounceClassification::Complaint,
+        ], true);
+
+        return $isReport && $matchOutcome->isIdBased();
     }
 
     /**

@@ -592,6 +592,12 @@ return [
             //     // Optional heartbeat (e.g. an Oh Dear cron check URL), called
             //     // after every successful sweep of this inbox. Null = off.
             //     'ping_url' => env('MESSENGER_IMAP_INFO_PING_URL'),
+            //
+            //     // Optional extra folders read after `folder` in report mode
+            //     // (e.g. the provider's spam folder): only bounces/complaints
+            //     // matched by id are processed, everything else is flagged
+            //     // seen and never answered or forwarded.
+            //     'report_folders' => ['Spam'],
             // ],
         ],
 
