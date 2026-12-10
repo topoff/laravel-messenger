@@ -48,6 +48,9 @@ In your application's `config/messenger.php` (or env vars feeding it):
 
             'max_messages_per_run' => 200,
             'fetch_since_days'     => 14,
+
+            // Optional heartbeat, called after every successful sweep.
+            'ping_url'             => env('MESSENGER_IMAP_INFO_PING_URL'),
         ],
     ],
 ],
@@ -86,6 +89,10 @@ php artisan messenger:imap:fetch topoffer_info         # one full sweep
 ```
 
 The scheduler entry runs automatically once `messenger.imap.enabled` is `true` (default cron: `*/10 * * * *`).
+
+### 5. Heartbeat (optional)
+
+Set `ping_url` on an inbox (e.g. an Oh Dear cron check URL) to get alerted when the inbox stops being read. `ProcessImapInboxJob` calls it with a GET request **after a successful sweep**, from inside the job — not from the scheduler. A failed IMAP login, a missing folder, a scheduler entry that is no longer registered (`imap.enabled` off, inbox config gone) or a stalled queue all stop the heartbeat. A failing ping is only logged as a warning and never fails the sweep. Manual runs via `messenger:imap:fetch` ping as well (dry runs do not, they never reach the job).
 
 ## How matching works
 

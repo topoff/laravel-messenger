@@ -588,6 +588,10 @@ return [
             //     // Per-run safety caps.
             //     'max_messages_per_run' => 200,
             //     'fetch_since_days'     => 14,
+            //
+            //     // Optional heartbeat (e.g. an Oh Dear cron check URL), called
+            //     // after every successful sweep of this inbox. Null = off.
+            //     'ping_url' => env('MESSENGER_IMAP_INFO_PING_URL'),
             // ],
         ],
 

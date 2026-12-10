@@ -8,8 +8,10 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 use Topoff\Messenger\Services\Imap\ImapBounceProcessor;
@@ -23,6 +25,11 @@ use Topoff\Messenger\Services\Imap\WebklexInboundMessageSource;
  *
  * Marked ShouldBeUnique so the scheduler does not stack overlapping runs
  * against the same inbox when one pass takes longer than the cron interval.
+ *
+ * After a successful pass the job calls the inbox's optional `ping_url`
+ * (heartbeat, e.g. an Oh Dear cron check). It pings from inside the job, not
+ * from the scheduler, so the heartbeat proves that the inbox was actually
+ * read — a failing IMAP login or a missing scheduler entry both stop it.
  */
 class ProcessImapInboxJob implements ShouldBeUnique, ShouldQueue
 {
@@ -65,6 +72,8 @@ class ProcessImapInboxJob implements ShouldBeUnique, ShouldQueue
 
             Log::info('ProcessImapInboxJob: pass complete', $result->toArray());
 
+            $this->pingHeartbeat($config['ping_url'] ?? null);
+
             return $result;
         } catch (Throwable $e) {
             Log::error('ProcessImapInboxJob: failed', [
@@ -79,6 +88,29 @@ class ProcessImapInboxJob implements ShouldBeUnique, ShouldQueue
             } catch (Throwable) {
                 // ignore
             }
+        }
+    }
+
+    /**
+     * A failed ping must never fail the sweep — the missing heartbeat is
+     * what raises the alarm. Short timeouts keep the ping well inside the
+     * worker timeout; the log carries no exception message, because
+     * transport errors repeat the URL and its secret check token.
+     */
+    private function pingHeartbeat(mixed $url): void
+    {
+        if (! is_string($url) || trim($url) === '') {
+            return;
+        }
+
+        try {
+            Http::connectTimeout(3)->timeout(5)->get(trim($url))->throw();
+        } catch (Throwable $e) {
+            Log::warning('ProcessImapInboxJob: heartbeat ping failed', [
+                'inbox_key' => $this->inboxKey,
+                'exception' => $e::class,
+                'status' => $e instanceof RequestException ? $e->response->status() : null,
+            ]);
         }
     }
 }
